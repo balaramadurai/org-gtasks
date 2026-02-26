@@ -26,7 +26,9 @@ jobs:
             --eval "(package-refresh-contents)" \
             --eval "(package-install 'request)"
       - name: Run tests
-        run: make test
+        run: |
+          REQ_DIR=$(find ~/.emacs.d/elpa -maxdepth 1 -name 'request-*' -type d | head -1)
+          make test DEPS_DIRS="-L $REQ_DIR"
 
   lint:
     runs-on: ubuntu-latest
