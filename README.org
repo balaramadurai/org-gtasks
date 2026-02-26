@@ -1,0 +1,166 @@
+#+TITLE: org-gtasks
+#+AUTHOR: Bala Ramadurai
+#+DESCRIPTION: Bidirectional sync between Google Tasks and Org-mode
+
+[[https://github.com/balaramadurai/org-gtasks/actions][https://github.com/balaramadurai/org-gtasks/actions/workflows/test.yml/badge.svg]]
+
+* org-gtasks
+
+Bidirectional synchronization between [[https://tasks.google.com][Google Tasks]] and [[https://orgmode.org][Org-mode]].
+Manage your tasks in Emacs and keep them in sync with Google Tasks seamlessly.
+
+** Features
+
+- *Bidirectional sync* --- Pull tasks from Google Tasks into Org headings, push changes back
+- *Automatic state sync* --- TODO state changes sync to Google automatically via =org-gtasks-mode=
+- *Full metadata* --- Titles, notes, due dates, completion status, and web links
+- *Subtask support* --- Parent/child task relationships (one level of nesting)
+- *PARA-compatible* --- Map Google Task lists to specific Org files or headings
+- *Smart pull* --- Preserves local TODO substates (=NEXT=, =WAITING=, etc.)
+- *Remote deletion handling* --- Configurable response: archive, delete, mark cancelled, or ignore
+- *Interactive commands* --- Create, push, browse, and delete tasks from Emacs
+
+** Requirements
+
+- Emacs 27.1+
+- Org-mode 9.0+
+- [[https://github.com/tkf/emacs-request][request.el]] 0.3.0+
+- [[https://github.com/telotortium/oauth2-auto][oauth2-auto]] and [[https://github.com/skeeto/emacs-aio][aio]] for OAuth2 authentication
+- A Google Cloud project with the [[https://console.cloud.google.com/apis/library/tasks.googleapis.com][Tasks API]] enabled
+
+** Installation
+
+*** Manual
+
+Clone this repository and add it to your =load-path=:
+
+#+begin_src elisp
+(add-to-list 'load-path "/path/to/org-gtasks")
+(require 'org-gtasks)
+#+end_src
+
+*** use-package (with straight.el)
+
+#+begin_src elisp
+(use-package org-gtasks
+  :straight (:host github :repo "balaramadurai/org-gtasks")
+  :config
+  (setq org-gtasks-account "your.email@gmail.com"))
+#+end_src
+
+** Configuration
+
+*** Google Cloud Setup
+
+1. Go to the [[https://console.cloud.google.com/][Google Cloud Console]]
+2. Create a project (or select an existing one)
+3. Enable the [[https://console.cloud.google.com/apis/library/tasks.googleapis.com][Google Tasks API]]
+4. Create OAuth 2.0 credentials (Desktop application type)
+5. Note your *Client ID* and *Client Secret*
+
+*** Emacs Setup
+
+Minimum configuration:
+
+#+begin_src elisp
+;; Your Google account email
+(setq org-gtasks-account "your.email@gmail.com")
+
+;; OAuth2 credentials from Google Cloud Console
+(setq oauth2-auto-google-client-id "your-client-id.apps.googleusercontent.com")
+(setq oauth2-auto-google-client-secret "your-client-secret")
+
+;; Default file for tasks (optional)
+(setq org-gtasks-default-file "~/org/gtasks.org")
+#+end_src
+
+*** List-to-File Mapping
+
+Map specific Google Task lists to Org files or file+heading pairs for PARA-style organization:
+
+#+begin_src elisp
+(setq org-gtasks-list-file-alist
+      '(("list-id-1" . "~/org/work.org")
+        ("list-id-2" . ("~/org/personal.org" . "Personal Tasks"))))
+#+end_src
+
+Use =M-x org-gtasks-fetch-lists= to discover your list IDs.
+
+*** Additional Options
+
+#+begin_src elisp
+;; TODO keywords used for sync (default: "TODO" and "DONE")
+(setq org-gtasks-todo-state "TODO")
+(setq org-gtasks-done-state "DONE")
+
+;; Preserve local substates during pull (won't overwrite these with TODO)
+(setq org-gtasks-open-substates '("NEXT" "WAITING"))
+
+;; Include completed tasks when pulling (default: nil)
+(setq org-gtasks-sync-completed t)
+
+;; Handle tasks deleted remotely: 'ask, 'archive, 'delete, 'mark, or nil
+(setq org-gtasks-handle-remote-deletion 'ask)
+
+;; Enable automatic sync on TODO state changes
+(org-gtasks-mode 1)
+#+end_src
+
+** Usage
+
+| Command                       | Description                                  |
+|-------------------------------+----------------------------------------------|
+| =M-x org-gtasks-fetch-lists=   | Display available Google Task lists          |
+| =M-x org-gtasks-pull=          | Pull tasks from Google into Org files        |
+| =M-x org-gtasks-sync=          | Bidirectional sync (pull then push)          |
+| =M-x org-gtasks-push-at-point= | Push the heading at point to Google Tasks    |
+| =M-x org-gtasks-create-task=   | Create a new task interactively              |
+| =M-x org-gtasks-browse-task=   | Open current task in Google Tasks web UI     |
+| =M-x org-gtasks-delete-at-point= | Delete task from Google and handle locally |
+
+*** Typical Workflow
+
+1. Run =M-x org-gtasks-fetch-lists= to see your Google Task lists and their IDs
+2. Configure =org-gtasks-list-file-alist= to map lists to Org files
+3. Run =M-x org-gtasks-pull= to import tasks
+4. Edit tasks in Org-mode as usual
+5. Enable =org-gtasks-mode= to auto-sync TODO state changes, or use =M-x org-gtasks-push-at-point= manually
+
+*** Task Metadata
+
+Synced tasks store metadata in Org property drawers:
+
+#+begin_src org
+,* TODO Buy groceries
+DEADLINE: <2026-03-01 Sun>
+:PROPERTIES:
+:GTASK_ID: abc123
+:GTASK_LIST_ID: list-xyz
+:GTASK_LIST: My Tasks
+:GTASK_STATUS: needsAction
+:GTASK_UPDATED: 2026-02-26T10:00:00.000Z
+:END:
+Some notes about the task.
+#+end_src
+
+** Development
+
+*** Running Tests
+
+#+begin_src sh
+make test
+#+end_src
+
+*** Linting
+
+#+begin_src sh
+make lint
+#+end_src
+
+*** CI
+
+Tests run automatically on push and pull requests across Emacs 27.1, 28.2, and 29.4 via GitHub Actions.
+
+** License
+
+GNU General Public License v3.0. See [[file:LICENSE][LICENSE]].
