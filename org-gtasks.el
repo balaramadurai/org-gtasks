@@ -831,6 +831,77 @@ Pushes state changes to Google Tasks when not already syncing."
                   (error-message-string err)))))))
 
 
+;;; Bulk push helpers
+
+(defun org-gtasks--collect-headings-in-file (file)
+  "Collect all headings with GTASK_ID in FILE.
+Returns a list of (MARKER . (TASK-ID . LIST-ID)) tuples."
+  (let ((results nil))
+    (when (file-exists-p file)
+      (with-current-buffer (find-file-noselect file)
+        (org-with-wide-buffer
+         (goto-char (point-min))
+         (while (re-search-forward ":GTASK_ID:" nil t)
+           (let ((task-id (string-trim (or (org-entry-get nil "GTASK_ID") "")))
+                 (list-id (string-trim (or (org-entry-get nil "GTASK_LIST_ID") ""))))
+             (when (and (not (string-empty-p task-id))
+                        (not (string-empty-p list-id)))
+               (push (cons (point-marker) (cons task-id list-id)) results)))
+           (org-end-of-subtree t t)))))
+    (nreverse results)))
+
+(defun org-gtasks--collect-all-task-headings ()
+  "Collect all headings with GTASK_ID across agenda and mapped files.
+Returns a list of (MARKER . (TASK-ID . LIST-ID)) tuples."
+  (let ((results nil)
+        (seen-files nil))
+    ;; Collect from mapped files
+    (dolist (entry org-gtasks-list-file-alist)
+      (let ((file (expand-file-name
+                   (if (consp (cdr entry)) (cadr entry) (cdr entry)))))
+        (unless (member file seen-files)
+          (push file seen-files)
+          (setq results (append results
+                                (org-gtasks--collect-headings-in-file file))))))
+    ;; Collect from agenda files
+    (dolist (file (org-agenda-files t))
+      (let ((expanded (expand-file-name file)))
+        (unless (member expanded seen-files)
+          (push expanded seen-files)
+          (setq results (append results
+                                (org-gtasks--collect-headings-in-file expanded))))))
+    ;; Also check the default file
+    (let ((default (expand-file-name org-gtasks-default-file)))
+      (unless (member default seen-files)
+        (setq results (append results
+                              (org-gtasks--collect-headings-in-file default)))))
+    results))
+
+(defun org-gtasks--push-at-marker (marker)
+  "Push the task at MARKER to Google Tasks.
+Returns t on success, nil on error."
+  (condition-case err
+      (with-current-buffer (marker-buffer marker)
+        (org-with-wide-buffer
+         (goto-char marker)
+         (org-back-to-heading t)
+         (let* ((task-id (org-entry-get nil "GTASK_ID"))
+                (list-id (org-entry-get nil "GTASK_LIST_ID"))
+                (data (org-gtasks--org-to-task-data))
+                (result (org-gtasks--update-task list-id task-id data)))
+           (org-entry-put nil "GTASK_UPDATED"
+                          (or (alist-get 'updated result) ""))
+           (org-entry-put nil "GTASK_ETAG"
+                          (or (alist-get 'etag result) ""))
+           (org-entry-put nil "GTASK_STATUS"
+                          (or (alist-get 'status result) ""))
+           t)))
+    (error
+     (message "org-gtasks: push failed at %s: %s"
+              marker (error-message-string err))
+     nil)))
+
+
 ;;; Interactive commands
 
 ;;;###autoload
@@ -877,12 +948,43 @@ With LIST-ID, pull only that list.  Otherwise pull all configured lists."
               (org-gtasks--pull-list id title))))))))
 
 ;;;###autoload
+(defun org-gtasks-push-all ()
+  "Push all local Org headings with GTASK_ID to Google Tasks.
+Iterates across agenda files and mapped files, pushing each
+heading that has both GTASK_ID and GTASK_LIST_ID properties."
+  (interactive)
+  (let* ((headings (org-gtasks--collect-all-task-headings))
+         (total (length headings))
+         (success 0)
+         (fail 0))
+    (if (zerop total)
+        (message "org-gtasks: no task headings found to push")
+      (cl-loop for (marker . (_task-id . _list-id)) in headings
+               for i from 1
+               do (message "org-gtasks: pushing %d/%d..." i total)
+               (if (org-gtasks--push-at-marker marker)
+                   (cl-incf success)
+                 (cl-incf fail)))
+      ;; Save all modified buffers
+      (let ((saved-files nil))
+        (dolist (entry headings)
+          (let ((buf (marker-buffer (car entry))))
+            (when (and buf (buffer-modified-p buf)
+                       (not (member (buffer-file-name buf) saved-files)))
+              (with-current-buffer buf (save-buffer))
+              (push (buffer-file-name buf) saved-files)))))
+      (message "org-gtasks: pushed %d/%d tasks (%d failed)"
+               success total fail))))
+
+;;;###autoload
 (defun org-gtasks-sync (&optional list-id)
   "Perform bidirectional sync between Google Tasks and Org.
 With LIST-ID, sync only that list.  Otherwise sync all configured lists.
 Pull runs first (Google → Org), then local changes are pushed."
   (interactive)
-  (org-gtasks-pull list-id)
+  (let ((org-gtasks--syncing t))
+    (org-gtasks-pull list-id))
+  (org-gtasks-push-all)
   (message "org-gtasks: sync complete"))
 
 ;;;###autoload
