@@ -9,16 +9,75 @@
 Bidirectional synchronization between [[https://tasks.google.com][Google Tasks]] and [[https://orgmode.org][Org-mode]].
 Manage your tasks in Emacs and keep them in sync with Google Tasks seamlessly.
 
+Includes an optional Google Apps Script bridge for Google Calendar integration,
+enabling a full Emacs-to-Calendar pipeline via Google Tasks as the intermediary.
+
 ** Features
+
+*** Core (Elisp Package)
 
 - *Bidirectional sync* --- Pull tasks from Google Tasks into Org headings, push changes back
 - *Automatic state sync* --- TODO state changes sync to Google automatically via =org-gtasks-mode=
-- *Full metadata* --- Titles, notes, due dates, completion status, and web links
-- *Subtask support* --- Parent/child task relationships (one level of nesting)
-- *PARA-compatible* --- Map Google Task lists to specific Org files or headings
-- *Smart pull* --- Preserves local TODO substates (=NEXT=, =WAITING=, etc.)
+- *Full metadata preservation* --- Titles, notes, due dates, completion status, web links, and ETags
+- *Subtask support* --- Parent/child task relationships (one level of nesting via Google Tasks API)
+- *PARA-compatible organization* --- Map Google Task lists to specific Org files or file+heading pairs
+- *Smart pull* --- Preserves local TODO substates (=NEXT=, =WAITING=, etc.) during pull
 - *Remote deletion handling* --- Configurable response: archive, delete, mark cancelled, or ignore
 - *Interactive commands* --- Create, push, browse, and delete tasks from Emacs
+- *Pagination* --- Handles task lists with 100+ items via automatic page token iteration
+- *OAuth2 authentication* --- Secure token management via =oauth2-auto= with automatic retry on 401
+- *Agenda integration* --- Push/browse/delete tasks directly from =org-agenda= views
+- *Cross-file task search* --- Finds tasks across agenda files and archives (survives refiling)
+- *List ID inference* --- Automatically determines target list from heading hierarchy or file mapping
+- *Bulk push* --- Push all local task headings to Google in one operation
+- *ETag tracking* --- Conflict-aware sync using Google API ETags
+- *Feedback loop prevention* --- =org-gtasks--syncing= flag prevents infinite loops during sync
+
+*** Google Calendar Bridge (Apps Script)
+
+The =contrib/family-calendar-to-tasks.gs= script extends org-gtasks with Google Calendar
+integration. Deploy it as a Google Apps Script to enable:
+
+- *Calendar → Tasks* --- Calendar events matching configurable filters become Google Tasks
+- *Tasks → Calendar* --- New tasks in a designated list become calendar events with email reminders
+- *Completion sync* --- Completed tasks update calendar events (title/color for one-off, description for recurring)
+- *Date change sync* --- Calendar event date changes propagate to task deadlines (date-only; Tasks API limitation)
+- *Recurring event handling* --- Only creates one task per series; completing it releases the next occurrence
+- *Subtask → checklist* --- Subtasks render as checklist items in calendar event descriptions
+- *Duplicate prevention* --- Title matching + calendar link detection + processedIds mapping
+- *Event-Time metadata* --- Parses =Event-Time: HH:MM= from task notes (embedded by org-gtasks advice) for timed events
+- *Configurable filters* --- Filter by keyword prefix (=TODO:=, =T:=, =TASK:=), color, all-day, or all events
+- *Email reminders* --- Configurable reminder schedule on calendar events created from tasks
+- *Bidirectional loop prevention* --- Tasks from calendar events don't create duplicate calendar entries
+- *State persistence* --- Script properties track processed IDs, recurring series, and task-to-event mappings
+- *180-day cleanup* --- Automatic pruning of old processed IDs to prevent property bloat
+
+** Architecture
+
+#+begin_example
+┌─────────────────────────────────────────────┐
+│  Emacs org-mode                             │
+│  ├─ org-gtasks.el (bidirectional sync)      │
+│  ├─ Properties: GTASK_ID, GTASK_LIST, etc.  │
+│  └─ org-gtasks-mode (auto state sync)       │
+└──────────────────┬──────────────────────────┘
+                   │ HTTP/REST (OAuth2)
+┌──────────────────▼──────────────────────────┐
+│  Google Tasks API                           │
+│  ├─ Task lists and tasks CRUD               │
+│  ├─ Date-only due dates (no time component) │
+│  └─ One level of subtask nesting            │
+└──────────────────┬──────────────────────────┘
+                   │ Apps Script bridge
+                   │ (optional, runs on Google)
+┌──────────────────▼──────────────────────────┐
+│  Google Calendar                            │
+│  ├─ Family/shared calendar events           │
+│  ├─ Keyword filtering (T:, TODO:, TASK:)    │
+│  ├─ Recurring event series tracking         │
+│  └─ Email reminders for family members      │
+└─────────────────────────────────────────────┘
+#+end_example
 
 ** Requirements
 
@@ -106,16 +165,42 @@ Use =M-x org-gtasks-fetch-lists= to discover your list IDs.
 (org-gtasks-mode 1)
 #+end_src
 
+*** Event-Time Embedding (for Calendar Bridge)
+
+To preserve time information through the Google Tasks date-only limitation,
+add this advice to embed =Event-Time: HH:MM= in task notes:
+
+#+begin_src elisp
+(defun my/gtasks-embed-time (orig-fun &rest args)
+  "Embed DEADLINE/SCHEDULED time into task notes for the Calendar bridge."
+  (let* ((timestamp (or (org-entry-get nil "DEADLINE")
+                        (org-entry-get nil "SCHEDULED")))
+         (time-str (when (and timestamp
+                              (string-match "\\([0-9]\\{2\\}:[0-9]\\{2\\}\\)" timestamp))
+                     (match-string 1 timestamp))))
+    (when time-str
+      (let ((notes (org-gtasks--get-body-text)))
+        (unless (and notes (string-match-p "Event-Time:" notes))
+          (save-excursion
+            (org-back-to-heading t)
+            (org-end-of-meta-data t)
+            (insert "Event-Time: " time-str "\n")))))
+    (apply orig-fun args)))
+
+(advice-add 'org-gtasks--org-to-task-data :around #'my/gtasks-embed-time)
+#+end_src
+
 ** Usage
 
-| Command                       | Description                                  |
-|-------------------------------+----------------------------------------------|
-| =M-x org-gtasks-fetch-lists=   | Display available Google Task lists          |
-| =M-x org-gtasks-pull=          | Pull tasks from Google into Org files        |
-| =M-x org-gtasks-sync=          | Bidirectional sync (pull then push)          |
-| =M-x org-gtasks-push-at-point= | Push the heading at point to Google Tasks    |
-| =M-x org-gtasks-create-task=   | Create a new task interactively              |
-| =M-x org-gtasks-browse-task=   | Open current task in Google Tasks web UI     |
+| Command                         | Description                                |
+|---------------------------------+--------------------------------------------|
+| =M-x org-gtasks-fetch-lists=   | Display available Google Task lists        |
+| =M-x org-gtasks-pull=          | Pull tasks from Google into Org files      |
+| =M-x org-gtasks-push-all=      | Push all local task headings to Google     |
+| =M-x org-gtasks-sync=          | Bidirectional sync (pull then push)        |
+| =M-x org-gtasks-push-at-point= | Push the heading at point to Google Tasks  |
+| =M-x org-gtasks-create-task=   | Create a new task interactively            |
+| =M-x org-gtasks-browse-task=   | Open current task in Google Tasks web UI   |
 | =M-x org-gtasks-delete-at-point= | Delete task from Google and handle locally |
 
 *** Typical Workflow
@@ -139,9 +224,56 @@ DEADLINE: <2026-03-01 Sun>
 :GTASK_LIST: My Tasks
 :GTASK_STATUS: needsAction
 :GTASK_UPDATED: 2026-02-26T10:00:00.000Z
+:GTASK_ETAG: "etag-value"
 :END:
 Some notes about the task.
 #+end_src
+
+Subtasks additionally have:
+
+#+begin_src org
+:GTASK_PARENT: parent-task-id
+#+end_src
+
+** Google Calendar Bridge Setup
+
+The Apps Script bridge is in =contrib/family-calendar-to-tasks.gs=.
+
+*** Installation
+
+1. Go to [[https://script.google.com]] and create a new project
+2. Paste the contents of =contrib/family-calendar-to-tasks.gs= as =Code.gs=
+3. Click the =+= button next to "Services" and enable the *Google Tasks API*
+4. Update =CONFIG.FAMILY_CALENDAR_ID= with your calendar ID (find it in Google Calendar Settings)
+5. Run =setupTrigger()= once to start 15-minute polling
+6. Authorize when prompted
+
+*** Configuration
+
+Edit the =CONFIG= object at the top of the script:
+
+| Setting                        | Default            | Description                                      |
+|--------------------------------+--------------------+--------------------------------------------------|
+| =FAMILY_CALENDAR_ID=           | (required)         | Your shared Google Calendar ID                   |
+| =TASK_LIST_NAME=               | ="Family"=         | Google Task list name (created if missing)        |
+| =FILTER_MODE=                  | ="keyword"=        | How to select events: =all=, =color=, =keyword=, =allday= |
+| =TASK_KEYWORDS=                | =["T:","TODO:","TASK:"]= | Keyword prefixes for keyword filter        |
+| =TASK_COLORS=                  | =["11","6"]=       | Calendar color IDs for color filter              |
+| =MARK_COMPLETED_ON_CALENDAR=   | =true=             | Update calendar when tasks complete              |
+| =COMPLETED_COLOR=              | ="2"= (Sage)       | Color for completed events                       |
+| =TASKS_TO_CALENDAR=            | =true=             | Create calendar events from tasks                |
+| =TASK_EVENT_COLOR=             | ="11"= (Tomato)    | Color for task-created events                    |
+| =TASK_EVENT_DURATION_MINUTES=  | =30=               | Default event duration                           |
+| =TASK_EVENT_REMINDER_MINUTES=  | =[1440, 60]=       | Email reminders (minutes before)                 |
+
+*** Maintenance Functions
+
+| Function          | Description                               |
+|-------------------+-------------------------------------------|
+| =setupTrigger()=  | Start 15-minute polling                   |
+| =removeTrigger()= | Stop polling                              |
+| =testRun()=       | Manual test with logging                  |
+| =resetState()=    | Clear all state and reprocess from scratch |
 
 ** Development
 

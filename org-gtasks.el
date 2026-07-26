@@ -4,7 +4,7 @@
 
 ;; Author: Bala Ramadurai <bala@balaramadurai.net>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "27.1") (org "9.0") (request "0.3.0"))
+;; Package-Requires: ((emacs "27.1") (org "9.0") (request "0.3.0") (aio "1.0"))
 ;; Keywords: convenience calendar org
 ;; URL: https://github.com/balaramadurai/org-gtasks
 
@@ -53,10 +53,10 @@
 (require 'request)
 (require 'subr-x)
 (require 'cl-lib)
+(require 'aio)
 
 ;; Soft dependencies — loaded at runtime when auth is needed
 (declare-function oauth2-auto-access-token "ext:oauth2-auto")
-(declare-function aio-wait-for "ext:aio")
 (defvar oauth2-auto-google-client-id)
 (defvar oauth2-auto-google-client-secret)
 (defvar oauth2-auto-additional-providers-alist)
@@ -138,6 +138,9 @@ When nil, leave the heading as-is."
 (defvar org-gtasks--syncing nil
   "Non-nil when sync is in progress, to prevent feedback loops.")
 
+(defvar org-gtasks--sync-in-progress nil
+  "Non-nil when an async sync is running, to prevent concurrent syncs.")
+
 (defconst org-gtasks--api-base "https://tasks.googleapis.com/tasks/v1"
   "Base URL for Google Tasks API v1.")
 
@@ -159,121 +162,114 @@ When nil, leave the heading as-is."
                    (client_id . ,oauth2-auto-google-client-id)
                    (client_secret . ,oauth2-auto-google-client-secret)))))
 
-(defun org-gtasks--get-access-token ()
-  "Return the OAuth2 access token for the configured account."
+;;; HTTP API layer
+
+(defun org-gtasks--make-request (method url headers data params)
+  "Return an aio promise for a single HTTP request.
+Resolves to (STATUS . BODY) — STATUS is the HTTP code, BODY is parsed JSON."
+  (let ((promise (aio-promise)))
+    (request url
+      :type method
+      :headers headers
+      :data data
+      :params params
+      :parser 'json-read
+      :success (cl-function
+                (lambda (&key data response &allow-other-keys)
+                  (aio-resolve promise
+                               (lambda ()
+                                 (cons (request-response-status-code response) data)))))
+      :error (cl-function
+              (lambda (&key response &allow-other-keys)
+                (aio-resolve promise
+                             (lambda ()
+                               (cons (or (request-response-status-code response) 0) nil))))))
+    promise))
+
+(aio-defun org-gtasks--api-request (method endpoint &optional data params)
+  "Make an authenticated async API request.
+METHOD, ENDPOINT, DATA, PARAMS same as before.  Returns parsed JSON."
   (unless org-gtasks-account
     (user-error "Set `org-gtasks-account' to your Google account email"))
   (org-gtasks--ensure-provider)
-  (require 'aio)
-  (aio-wait-for (oauth2-auto-access-token org-gtasks-account 'org-gtasks)))
-
-
-;;; HTTP API layer
-
-(defun org-gtasks--api-request (method endpoint &optional data params)
-  "Make an authenticated API request.
-METHOD is \"GET\", \"POST\", \"PATCH\", or \"DELETE\".
-ENDPOINT is relative to the API base URL.
-DATA is an alist to send as JSON body.
-PARAMS is an alist of query parameters.
-Returns parsed JSON response as an alist."
-  (let* ((token (org-gtasks--get-access-token))
+  (let* ((token (aio-await (oauth2-auto-access-token org-gtasks-account 'org-gtasks)))
          (url (concat org-gtasks--api-base endpoint))
-         (response (request url
-                     :type method
-                     :headers `(("Authorization" . ,(format "Bearer %s" token))
-                                ("Content-Type" . "application/json"))
-                     :data (when data (json-encode data))
-                     :params params
-                     :parser 'json-read
-                     :sync t
-                     :silent t)))
-    (when response
-      (let ((status (request-response-status-code response))
-            (body (request-response-data response)))
-        (cond
-         ((and status (>= status 200) (< status 300))
-          body)
-         ((eq status 401)
-          ;; Token expired — retry once
-          (let* ((new-token (org-gtasks--get-access-token))
-                 (retry (request url
-                           :type method
-                           :headers `(("Authorization" . ,(format "Bearer %s" new-token))
-                                      ("Content-Type" . "application/json"))
-                           :data (when data (json-encode data))
-                           :params params
-                           :parser 'json-read
-                           :sync t
-                           :silent t)))
-            (if (and retry
-                     (let ((s (request-response-status-code retry)))
-                       (and s (>= s 200) (< s 300))))
-                (request-response-data retry)
-              (error "Google Tasks API request failed after retry: %s %s → %s"
-                     method endpoint
-                     (request-response-status-code retry)))))
-         (t
-          (error "Google Tasks API request failed: %s %s → %s: %s"
-                 method endpoint status body)))))))
+         (headers `(("Authorization" . ,(format "Bearer %s" token))
+                    ("Content-Type" . "application/json")))
+         (body (when data (json-encode data)))
+         (result (aio-await (org-gtasks--make-request method url headers body params)))
+         (status (car result))
+         (resp-body (cdr result)))
+    (cond
+     ((and status (>= status 200) (< status 300))
+      resp-body)
+     ((eq status 401)
+      ;; Retry once — oauth2-auto should refresh on second call
+      (let* ((new-token (aio-await (oauth2-auto-access-token org-gtasks-account 'org-gtasks)))
+             (new-headers `(("Authorization" . ,(format "Bearer %s" new-token))
+                            ("Content-Type" . "application/json")))
+             (retry (aio-await (org-gtasks--make-request method url new-headers body params)))
+             (retry-status (car retry))
+             (retry-body (cdr retry)))
+        (if (and retry-status (>= retry-status 200) (< retry-status 300))
+            retry-body
+          (error "Google Tasks API request failed after retry: %s %s → %s"
+                 method endpoint retry-status))))
+     (t
+      (error "Google Tasks API request failed: %s %s → %s: %s"
+             method endpoint status resp-body)))))
 
-(defun org-gtasks--fetch-task-lists ()
+(aio-defun org-gtasks--fetch-task-lists ()
   "Fetch all task lists from Google Tasks API.
 Returns a list of task list alists with keys `id', `title', etc."
   (let ((items nil)
-        (page-token nil))
-    (cl-loop
-     do (let* ((params (append '(("maxResults" . "100"))
-                               (when page-token
-                                 `(("pageToken" . ,page-token)))))
-              (response (org-gtasks--api-request "GET" "/users/@me/lists" nil params)))
-          (setq items (append items
-                              (append (alist-get 'items response) nil)))
-          (setq page-token (alist-get 'nextPageToken response)))
-     while page-token)
+        (page-token nil)
+        (done nil))
+    (while (not done)
+      (let* ((params (append '(("maxResults" . "100"))
+                             (when page-token `(("pageToken" . ,page-token)))))
+             (response (aio-await (org-gtasks--api-request "GET" "/users/@me/lists" nil params))))
+        (setq items (append items (append (alist-get 'items response) nil)))
+        (setq page-token (alist-get 'nextPageToken response))
+        (setq done (null page-token))))
     items))
 
-(defun org-gtasks--fetch-tasks (list-id)
+(aio-defun org-gtasks--fetch-tasks (list-id)
   "Fetch all tasks from LIST-ID.
 Returns a list of task alists.  Respects `org-gtasks-sync-completed'."
   (let ((items nil)
-        (page-token nil))
-    (cl-loop
-     do (let* ((params (append `(("maxResults" . "100")
-                                 ("showCompleted" . ,(if org-gtasks-sync-completed
-                                                        "true" "false"))
-                                 ("showHidden" . ,(if org-gtasks-sync-completed
-                                                      "true" "false")))
-                               (when page-token
-                                 `(("pageToken" . ,page-token)))))
-              (response (org-gtasks--api-request
-                         "GET"
-                         (format "/lists/%s/tasks" list-id)
-                         nil params)))
-          (setq items (append items
-                              (append (alist-get 'items response) nil)))
-          (setq page-token (alist-get 'nextPageToken response)))
-     while page-token)
+        (page-token nil)
+        (done nil))
+    (while (not done)
+      (let* ((params (append `(("maxResults" . "100")
+                               ("showCompleted" . ,(if org-gtasks-sync-completed "true" "false"))
+                               ("showHidden" . ,(if org-gtasks-sync-completed "true" "false")))
+                             (when page-token `(("pageToken" . ,page-token)))))
+             (response (aio-await (org-gtasks--api-request
+                                   "GET" (format "/lists/%s/tasks" list-id) nil params))))
+        (setq items (append items (append (alist-get 'items response) nil)))
+        (setq page-token (alist-get 'nextPageToken response))
+        (setq done (null page-token))))
     items))
 
-(defun org-gtasks--create-task (list-id data &optional parent-id)
+(aio-defun org-gtasks--create-task (list-id data &optional parent-id)
   "Create a new task in LIST-ID with DATA alist.
 Optional PARENT-ID makes this a subtask."
   (let ((params (when parent-id `(("parent" . ,parent-id)))))
-    (org-gtasks--api-request "POST"
-                             (format "/lists/%s/tasks" list-id)
-                             data params)))
+    (aio-await (org-gtasks--api-request "POST"
+                                        (format "/lists/%s/tasks" list-id)
+                                        data params))))
 
-(defun org-gtasks--update-task (list-id task-id data)
+(aio-defun org-gtasks--update-task (list-id task-id data)
   "Update task TASK-ID in LIST-ID with DATA alist."
-  (org-gtasks--api-request "PATCH"
-                           (format "/lists/%s/tasks/%s" list-id task-id)
-                           data))
+  (aio-await (org-gtasks--api-request "PATCH"
+                                      (format "/lists/%s/tasks/%s" list-id task-id)
+                                      data)))
 
-(defun org-gtasks--delete-task (list-id task-id)
+(aio-defun org-gtasks--delete-task (list-id task-id)
   "Delete task TASK-ID from LIST-ID."
-  (org-gtasks--api-request "DELETE"
-                           (format "/lists/%s/tasks/%s" list-id task-id)))
+  (aio-await (org-gtasks--api-request "DELETE"
+                                      (format "/lists/%s/tasks/%s" list-id task-id))))
 
 
 ;;; Conversion functions
@@ -317,13 +313,15 @@ Returns nil if DUE-STR is nil or empty."
       (format "<%s %s>" date-str day-name))))
 
 (defun org-gtasks--deadline-to-rfc3339 ()
-  "Extract DEADLINE from Org heading at point and return as RFC 3339 date.
+  "Extract DEADLINE or SCHEDULED from Org heading at point as RFC 3339 date.
+DEADLINE takes priority; SCHEDULED is used as fallback.
 Google Tasks only supports date-only due dates (no time component).
-Returns nil if no DEADLINE is set."
-  (let ((deadline (org-entry-get nil "DEADLINE")))
-    (when (and deadline
-               (string-match "\\([0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\)" deadline))
-      (concat (match-string 1 deadline) "T00:00:00.000Z"))))
+Returns nil if neither DEADLINE nor SCHEDULED is set."
+  (let ((timestamp (or (org-entry-get nil "DEADLINE")
+                       (org-entry-get nil "SCHEDULED"))))
+    (when (and timestamp
+               (string-match "\\([0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\)" timestamp))
+      (concat (match-string 1 timestamp) "T00:00:00.000Z"))))
 
 (defun org-gtasks--format-links (links)
   "Format Google Tasks LINKS array as Org links.
@@ -403,6 +401,13 @@ Returns an alist suitable for POST/PATCH requests."
     (when (string= status "completed")
       (push `(completed . ,(org-gtasks--format-rfc3339 (current-time))) data))
     data))
+
+(defun org-gtasks--content-hash (data)
+  "Compute a stable hash of pushable fields in task DATA alist.
+Covers title, status, notes, due — excludes `completed' which always
+carries the current timestamp and would invalidate the hash every call."
+  (md5 (format "%S" (mapcar (lambda (k) (cons k (alist-get k data)))
+                             '(title status notes due)))))
 
 (defun org-gtasks--get-body-text ()
   "Get the body text of the Org heading at point.
@@ -557,7 +562,11 @@ LIST-ID and LIST-TITLE provide context."
                    (push formatted-links body-parts))
                  (when body-parts
                    (org-gtasks--replace-body-text
-                    (mapconcat #'identity (nreverse body-parts) "\n"))))))))))))
+                    (mapconcat #'identity (nreverse body-parts) "\n"))))
+               ;; Snapshot content hash so push-all skips this task if unchanged
+               (org-entry-put nil "GTASK_CONTENT_HASH"
+                              (org-gtasks--content-hash
+                               (org-gtasks--org-to-task-data)))))))))))
 
 (defun org-gtasks--replace-body-text (new-text)
   "Replace the body text of the Org heading at point with NEW-TEXT."
@@ -590,7 +599,8 @@ LIST-ID and LIST-TITLE provide context."
 LIST-ID and LIST-TITLE provide context.
 Optional PARENT-MARKER inserts as child of that heading."
   (let* ((level (if parent-marker 3 2))
-         (org-text (org-gtasks--task-to-org task list-id list-title level)))
+         (org-text (org-gtasks--task-to-org task list-id list-title level))
+         (task-id (alist-get 'id task)))
     (if parent-marker
         ;; Insert as subtask
         (with-current-buffer (marker-buffer parent-marker)
@@ -605,7 +615,17 @@ Optional PARENT-MARKER inserts as child of that heading."
           (org-with-wide-buffer
            (goto-char list-marker)
            (org-end-of-subtree t t)
-           (insert org-text)))))))
+           (insert org-text)))))
+    ;; Snapshot content hash so push-all skips this task if unchanged after pull
+    (let ((new-marker (org-gtasks--find-task-heading list-id task-id)))
+      (when new-marker
+        (with-current-buffer (marker-buffer new-marker)
+          (org-with-wide-buffer
+           (goto-char new-marker)
+           (org-back-to-heading t)
+           (org-entry-put nil "GTASK_CONTENT_HASH"
+                          (org-gtasks--content-hash
+                           (org-gtasks--org-to-task-data)))))))))
 
 (defun org-gtasks--collect-ids-in-file (file list-id)
   "Collect GTASK_IDs matching LIST-ID in FILE."
@@ -667,45 +687,38 @@ LIST-ID and TASK-ID identify the local Org heading."
               (message "org-gtasks: marked cancelled \"%s\"" title))
              ('nil nil))))))))
 
-(defun org-gtasks--pull-list (list-id list-title)
+(aio-defun org-gtasks--pull-list (list-id list-title)
   "Pull all tasks from LIST-ID (LIST-TITLE) into Org."
   (message "org-gtasks: pulling tasks from \"%s\"..." list-title)
-  (let* ((tasks (org-gtasks--fetch-tasks list-id))
+  (let* ((tasks (aio-await (org-gtasks--fetch-tasks list-id)))
          (remote-ids (mapcar (lambda (tk) (alist-get 'id tk)) tasks))
          (local-ids (org-gtasks--collect-local-task-ids list-id))
          (deleted-ids (cl-set-difference local-ids remote-ids :test #'string=))
          (new-count 0)
          (updated-count 0)
          (deleted-count 0)
-         ;; Separate root tasks and subtasks
-         (root-tasks (cl-remove-if (lambda (t) (alist-get 'parent t)) tasks))
-         (sub-tasks (cl-remove-if-not (lambda (t) (alist-get 'parent t)) tasks)))
-    ;; Process root tasks first
+         (root-tasks (cl-remove-if (lambda (tk) (alist-get 'parent tk)) tasks))
+         (sub-tasks (cl-remove-if-not (lambda (tk) (alist-get 'parent tk)) tasks)))
     (dolist (task root-tasks)
       (let ((task-id (alist-get 'id task)))
         (if (org-gtasks--task-exists-p list-id task-id)
-            (progn
-              (org-gtasks--update-task-entry task list-id list-title)
-              (cl-incf updated-count))
+            (progn (org-gtasks--update-task-entry task list-id list-title)
+                   (cl-incf updated-count))
           (org-gtasks--insert-task task list-id list-title)
           (cl-incf new-count))))
-    ;; Process subtasks
     (dolist (task sub-tasks)
       (let ((task-id (alist-get 'id task))
             (parent-id (alist-get 'parent task)))
         (if (org-gtasks--task-exists-p list-id task-id)
-            (progn
-              (org-gtasks--update-task-entry task list-id list-title)
-              (cl-incf updated-count))
+            (progn (org-gtasks--update-task-entry task list-id list-title)
+                   (cl-incf updated-count))
           (let ((parent-marker (org-gtasks--find-task-heading list-id parent-id)))
             (org-gtasks--insert-task task list-id list-title parent-marker)
             (cl-incf new-count)))))
-    ;; Handle tasks deleted from Google
     (when (and deleted-ids org-gtasks-handle-remote-deletion)
       (dolist (task-id deleted-ids)
         (org-gtasks--handle-deleted-task list-id task-id)
         (cl-incf deleted-count)))
-    ;; Save the buffer
     (let ((file (org-gtasks--get-list-file list-id)))
       (when (get-file-buffer file)
         (with-current-buffer (get-file-buffer file)
@@ -750,48 +763,27 @@ Google Tasks only supports one level of nesting."
             (when (and parent-gtask-id (not parent-parent))
               parent-gtask-id))))))
 
-(defun org-gtasks--push-task-at-point ()
-  "Push the Org heading at point to Google Tasks.
+(aio-defun org-gtasks--push-single-task (list-id)
+  "Push the Org heading at point as a single task to LIST-ID.
 Creates a new task if no GTASK_ID property exists,
 otherwise updates the existing task.
-For new tasks, infers list ID from hierarchy or file mapping,
-and detects parent-child relationships from Org heading structure.
-Note: Google Tasks only supports one level of subtasks."
+Returns the GTASK_ID of the pushed task."
   (let* ((task-id (org-entry-get nil "GTASK_ID"))
-         (list-id (org-gtasks--infer-list-id))
          (data (org-gtasks--org-to-task-data)))
-    (unless list-id
-      ;; Prompt user to pick a list
-      (let* ((lists (org-gtasks--fetch-task-lists))
-             (list-names (mapcar (lambda (l)
-                                   (cons (alist-get 'title l)
-                                         (alist-get 'id l)))
-                                 lists))
-             (chosen (completing-read "Task list: " list-names nil t)))
-        (setq list-id (cdr (assoc chosen list-names)))))
     (if task-id
-        ;; Update existing task
-        (let ((result (org-gtasks--update-task list-id task-id data)))
-          (org-entry-put nil "GTASK_UPDATED"
-                         (or (alist-get 'updated result) ""))
-          (org-entry-put nil "GTASK_ETAG"
-                         (or (alist-get 'etag result) ""))
-          (org-entry-put nil "GTASK_STATUS"
-                         (or (alist-get 'status result) ""))
-          (message "org-gtasks: updated task \"%s\""
-                   (alist-get 'title data)))
-      ;; Create new task
+        (let ((result (aio-await (org-gtasks--update-task list-id task-id data))))
+          (org-entry-put nil "GTASK_UPDATED" (or (alist-get 'updated result) ""))
+          (org-entry-put nil "GTASK_ETAG" (or (alist-get 'etag result) ""))
+          (org-entry-put nil "GTASK_STATUS" (or (alist-get 'status result) ""))
+          (message "org-gtasks: updated task \"%s\"" (alist-get 'title data))
+          task-id)
       (let* ((parent-id (org-gtasks--infer-parent-id))
-             (result (org-gtasks--create-task list-id data parent-id)))
-        ;; Store properties
+             (result (aio-await (org-gtasks--create-task list-id data parent-id))))
         (org-entry-put nil "GTASK_ID" (alist-get 'id result))
         (org-entry-put nil "GTASK_LIST_ID" list-id)
-        (org-entry-put nil "GTASK_UPDATED"
-                       (or (alist-get 'updated result) ""))
-        (org-entry-put nil "GTASK_ETAG"
-                       (or (alist-get 'etag result) ""))
-        (org-entry-put nil "GTASK_STATUS"
-                       (or (alist-get 'status result) ""))
+        (org-entry-put nil "GTASK_UPDATED" (or (alist-get 'updated result) ""))
+        (org-entry-put nil "GTASK_ETAG" (or (alist-get 'etag result) ""))
+        (org-entry-put nil "GTASK_STATUS" (or (alist-get 'status result) ""))
         (when parent-id
           (org-entry-put nil "GTASK_PARENT" parent-id))
         (when (and parent-id
@@ -804,7 +796,84 @@ Note: Google Tasks only supports one level of subtasks."
                            (org-entry-get nil "GTASK_LIST"))))
         (message "org-gtasks: created task \"%s\"%s"
                  (alist-get 'title data)
-                 (if parent-id " (subtask)" ""))))))
+                 (if parent-id " (subtask)" ""))
+        (alist-get 'id result)))))
+
+(defun org-gtasks--collect-child-positions ()
+  "Collect marker positions of direct child headings at point.
+Returns a list of markers to avoid invalidation during edits."
+  (let ((parent-level (org-current-level))
+        (subtree-end (save-excursion (org-end-of-subtree t t) (point)))
+        children)
+    (save-excursion
+      (org-back-to-heading t)
+      (forward-line 1)
+      (while (and (< (point) subtree-end)
+                  (re-search-forward org-heading-regexp subtree-end t))
+        (when (= (org-current-level) (1+ parent-level))
+          (push (point-marker) children))
+        ;; Skip deeper children to only collect direct children
+        (unless (= (org-current-level) (1+ parent-level))
+          (org-end-of-subtree t))))
+    (nreverse children)))
+
+(aio-defun org-gtasks--push-task-at-point ()
+  "Push the Org heading at point to Google Tasks.
+Creates a new task if no GTASK_ID property exists,
+otherwise updates the existing task.
+Also pushes direct child headings as subtasks.
+For new tasks, infers list ID from hierarchy or file mapping,
+and detects parent-child relationships from Org heading structure.
+Note: Google Tasks only supports one level of subtasks."
+  (let* ((list-id (org-gtasks--infer-list-id)))
+    (unless list-id
+      (let* ((lists (aio-await (org-gtasks--fetch-task-lists)))
+             (list-names (mapcar (lambda (l)
+                                   (cons (alist-get 'title l)
+                                         (alist-get 'id l)))
+                                 lists))
+             (chosen (completing-read "Task list: " list-names nil t)))
+        (setq list-id (cdr (assoc chosen list-names)))))
+    (let ((parent-gtask-id (aio-await (org-gtasks--push-single-task list-id)))
+          (child-markers (org-gtasks--collect-child-positions))
+          (child-count 0))
+      (when (and parent-gtask-id child-markers
+                 (not (org-entry-get nil "GTASK_PARENT")))
+        (dolist (marker child-markers)
+          (when (marker-buffer marker)
+            (let (child-task-id child-data)
+              ;; Phase 1: set properties + read data synchronously
+              ;; aio-await must not appear inside with-current-buffer / org-with-wide-buffer
+              (with-current-buffer (marker-buffer marker)
+                (org-with-wide-buffer
+                 (goto-char marker)
+                 (org-back-to-heading t)
+                 (unless (org-entry-get nil "GTASK_PARENT")
+                   (org-entry-put nil "GTASK_PARENT" parent-gtask-id))
+                 (org-entry-put nil "GTASK_LIST_ID" list-id)
+                 (setq child-task-id (org-entry-get nil "GTASK_ID")
+                       child-data    (org-gtasks--org-to-task-data))))
+              ;; Phase 2: network call at top level — outside unsupported special forms
+              (let ((result (if child-task-id
+                                (aio-await (org-gtasks--update-task
+                                            list-id child-task-id child-data))
+                              (aio-await (org-gtasks--create-task
+                                          list-id child-data parent-gtask-id)))))
+                ;; Phase 3: write back synchronously
+                (with-current-buffer (marker-buffer marker)
+                  (org-with-wide-buffer
+                   (goto-char marker)
+                   (org-back-to-heading t)
+                   (unless child-task-id
+                     (org-entry-put nil "GTASK_ID" (alist-get 'id result))
+                     (org-entry-put nil "GTASK_LIST_ID" list-id))
+                   (org-entry-put nil "GTASK_UPDATED" (or (alist-get 'updated result) ""))
+                   (org-entry-put nil "GTASK_ETAG"    (or (alist-get 'etag result) ""))
+                   (org-entry-put nil "GTASK_STATUS"  (or (alist-get 'status result) "")))))
+              (setq child-count (1+ child-count)))
+            (set-marker marker nil)))
+        (when (> child-count 0)
+          (message "org-gtasks: pushed %d subtask(s)" child-count))))))
 
 (defun org-gtasks--on-todo-state-change ()
   "Hook for `org-after-todo-state-change-hook'.
@@ -816,19 +885,27 @@ Pushes state changes to Google Tasks when not already syncing."
            (task-id (org-entry-get nil "GTASK_ID"))
            (todo (org-get-todo-state))
            (status (org-gtasks--todo-to-status todo))
-           (data `((status . ,status))))
+           (data `((status . ,status)))
+           (marker (point-marker)))
       (when (string= status "completed")
         (push `(completed . ,(org-gtasks--format-rfc3339 (current-time))) data))
-      (condition-case err
-          (let ((result (org-gtasks--update-task list-id task-id data)))
-            (org-entry-put nil "GTASK_STATUS" status)
-            (org-entry-put nil "GTASK_UPDATED"
-                           (or (alist-get 'updated result) ""))
-            (org-entry-put nil "GTASK_ETAG"
-                           (or (alist-get 'etag result) "")))
-        (error
-         (message "org-gtasks: failed to push state change: %s"
-                  (error-message-string err)))))))
+      (aio-with-async
+        (condition-case err
+            (let ((result (aio-await (org-gtasks--update-task list-id task-id data))))
+              (when (marker-buffer marker)
+                (with-current-buffer (marker-buffer marker)
+                  (save-excursion
+                    (goto-char marker)
+                    (org-back-to-heading t)
+                    (org-entry-put nil "GTASK_STATUS" status)
+                    (org-entry-put nil "GTASK_UPDATED" (or (alist-get 'updated result) ""))
+                    (org-entry-put nil "GTASK_ETAG" (or (alist-get 'etag result) ""))
+                    (org-entry-put nil "GTASK_CONTENT_HASH"
+                                   (org-gtasks--content-hash (org-gtasks--org-to-task-data)))))
+                (set-marker marker nil)))
+          (error
+           (message "org-gtasks: failed to push state change: %s"
+                    (error-message-string err))))))))
 
 
 ;;; Bulk push helpers
@@ -877,28 +954,38 @@ Returns a list of (MARKER . (TASK-ID . LIST-ID)) tuples."
                               (org-gtasks--collect-headings-in-file default)))))
     results))
 
-(defun org-gtasks--push-at-marker (marker)
+(aio-defun org-gtasks--push-at-marker (marker)
   "Push the task at MARKER to Google Tasks.
-Returns t on success, nil on error."
+Returns t on success, `skipped' when content is unchanged, nil on error."
   (condition-case err
-      (with-current-buffer (marker-buffer marker)
-        (org-with-wide-buffer
-         (goto-char marker)
-         (org-back-to-heading t)
-         (let* ((task-id (org-entry-get nil "GTASK_ID"))
-                (list-id (org-entry-get nil "GTASK_LIST_ID"))
-                (data (org-gtasks--org-to-task-data))
-                (result (org-gtasks--update-task list-id task-id data)))
-           (org-entry-put nil "GTASK_UPDATED"
-                          (or (alist-get 'updated result) ""))
-           (org-entry-put nil "GTASK_ETAG"
-                          (or (alist-get 'etag result) ""))
-           (org-entry-put nil "GTASK_STATUS"
-                          (or (alist-get 'status result) ""))
-           t)))
+      (let (task-id list-id data new-hash stored-hash)
+        ;; Phase 1: read synchronously — aio-await must not appear inside
+        ;; with-current-buffer / org-with-wide-buffer (unsupported by generator.el)
+        (with-current-buffer (marker-buffer marker)
+          (org-with-wide-buffer
+           (goto-char marker)
+           (org-back-to-heading t)
+           (setq task-id     (org-entry-get nil "GTASK_ID")
+                 list-id     (org-entry-get nil "GTASK_LIST_ID")
+                 data        (org-gtasks--org-to-task-data)
+                 new-hash    (org-gtasks--content-hash data)
+                 stored-hash (org-entry-get nil "GTASK_CONTENT_HASH"))))
+        (if (and stored-hash (string= stored-hash new-hash))
+            'skipped
+          ;; Phase 2: network call at top level — outside all unsupported special forms
+          (let ((result (aio-await (org-gtasks--update-task list-id task-id data))))
+            ;; Phase 3: write back synchronously — no aio-await inside
+            (with-current-buffer (marker-buffer marker)
+              (org-with-wide-buffer
+               (goto-char marker)
+               (org-back-to-heading t)
+               (org-entry-put nil "GTASK_UPDATED" (or (alist-get 'updated result) ""))
+               (org-entry-put nil "GTASK_ETAG"    (or (alist-get 'etag result) ""))
+               (org-entry-put nil "GTASK_STATUS"  (or (alist-get 'status result) ""))
+               (org-entry-put nil "GTASK_CONTENT_HASH" new-hash)))
+            t)))
     (error
-     (message "org-gtasks: push failed at %s: %s"
-              marker (error-message-string err))
+     (message "org-gtasks: push failed at %s: %s" marker (error-message-string err))
      nil)))
 
 
@@ -908,73 +995,96 @@ Returns t on success, nil on error."
 (defun org-gtasks-fetch-lists ()
   "Display available Google Tasks lists."
   (interactive)
-  (let ((lists (org-gtasks--fetch-task-lists)))
-    (if (null lists)
-        (message "org-gtasks: no task lists found")
-      (with-current-buffer (get-buffer-create "*Google Task Lists*")
-        (let ((inhibit-read-only t))
-          (erase-buffer)
-          (insert "Google Task Lists\n")
-          (insert (make-string 40 ?=) "\n\n")
-          (dolist (lst lists)
-            (insert (format "%-40s %s\n"
-                            (alist-get 'title lst)
-                            (alist-get 'id lst))))
-          (goto-char (point-min))
-          (special-mode))
-        (display-buffer (current-buffer))))))
+  (aio-with-async
+    (condition-case err
+        (let ((lists (aio-await (org-gtasks--fetch-task-lists))))
+          (if (null lists)
+              (message "org-gtasks: no task lists found")
+            (with-current-buffer (get-buffer-create "*Google Task Lists*")
+              (let ((inhibit-read-only t))
+                (erase-buffer)
+                (insert "Google Task Lists\n")
+                (insert (make-string 40 ?=) "\n\n")
+                (dolist (lst lists)
+                  (insert (format "%-40s %s\n"
+                                  (alist-get 'title lst)
+                                  (alist-get 'id lst))))
+                (goto-char (point-min))
+                (special-mode))
+              (display-buffer (current-buffer)))))
+      (error (message "org-gtasks: fetch-lists failed: %s" (error-message-string err))))))
 
 ;;;###autoload
 (defun org-gtasks-pull (&optional list-id)
   "Pull tasks from Google Tasks into Org.
 With LIST-ID, pull only that list.  Otherwise pull all configured lists."
   (interactive)
-  (let ((org-gtasks--syncing t))
-    (if list-id
-        ;; Pull specific list
-        (let* ((lists (org-gtasks--fetch-task-lists))
-               (lst (cl-find list-id lists
-                             :key (lambda (l) (alist-get 'id l))
-                             :test #'string=))
-               (title (or (and lst (alist-get 'title lst)) "Unknown")))
-          (org-gtasks--pull-list list-id title))
-      ;; Pull all lists that have file mappings, or all lists if none configured
-      (let ((lists (org-gtasks--fetch-task-lists)))
-        (dolist (lst lists)
-          (let ((id (alist-get 'id lst))
-                (title (alist-get 'title lst)))
-            (when (or (null org-gtasks-list-file-alist)
-                      (assoc id org-gtasks-list-file-alist))
-              (org-gtasks--pull-list id title))))))))
+  (when org-gtasks--sync-in-progress
+    (user-error "org-gtasks: sync already in progress"))
+  (setq org-gtasks--sync-in-progress t)
+  (message "org-gtasks: pulling...")
+  (aio-with-async
+    (unwind-protect
+        (condition-case err
+            (let ((org-gtasks--syncing t))
+              (if list-id
+                  (let* ((lists (aio-await (org-gtasks--fetch-task-lists)))
+                         (lst (cl-find list-id lists
+                                       :key (lambda (l) (alist-get 'id l))
+                                       :test #'string=))
+                         (title (or (and lst (alist-get 'title lst)) "Unknown")))
+                    (aio-await (org-gtasks--pull-list list-id title)))
+                (let ((lists (aio-await (org-gtasks--fetch-task-lists))))
+                  (dolist (lst lists)
+                    (let ((id (alist-get 'id lst))
+                          (title (alist-get 'title lst)))
+                      (when (or (null org-gtasks-list-file-alist)
+                                (assoc id org-gtasks-list-file-alist))
+                        (aio-await (org-gtasks--pull-list id title))))))))
+          (error (message "org-gtasks: pull failed: %s" (error-message-string err))))
+      (setq org-gtasks--sync-in-progress nil))))
 
 ;;;###autoload
 (defun org-gtasks-push-all ()
   "Push all local Org headings with GTASK_ID to Google Tasks.
 Iterates across agenda files and mapped files, pushing each
-heading that has both GTASK_ID and GTASK_LIST_ID properties."
+heading that has both GTASK_ID and GTASK_LIST_ID properties.
+Skips headings whose content hash matches the last pushed state."
   (interactive)
-  (let* ((headings (org-gtasks--collect-all-task-headings))
-         (total (length headings))
-         (success 0)
-         (fail 0))
-    (if (zerop total)
-        (message "org-gtasks: no task headings found to push")
-      (cl-loop for (marker . (_task-id . _list-id)) in headings
-               for i from 1
-               do (message "org-gtasks: pushing %d/%d..." i total)
-               (if (org-gtasks--push-at-marker marker)
-                   (cl-incf success)
-                 (cl-incf fail)))
-      ;; Save all modified buffers
-      (let ((saved-files nil))
-        (dolist (entry headings)
-          (let ((buf (marker-buffer (car entry))))
-            (when (and buf (buffer-modified-p buf)
-                       (not (member (buffer-file-name buf) saved-files)))
-              (with-current-buffer buf (save-buffer))
-              (push (buffer-file-name buf) saved-files)))))
-      (message "org-gtasks: pushed %d/%d tasks (%d failed)"
-               success total fail))))
+  (when org-gtasks--sync-in-progress
+    (user-error "org-gtasks: sync already in progress"))
+  (setq org-gtasks--sync-in-progress t)
+  (aio-with-async
+    (unwind-protect
+        (condition-case err
+            (let* ((headings (org-gtasks--collect-all-task-headings))
+                   (total (length headings))
+                   (success 0) (skipped 0) (fail 0))
+              (if (zerop total)
+                  (message "org-gtasks: no task headings found to push")
+                (let ((headings-left headings)
+                      (i 0))
+                  (while headings-left
+                    (let* ((entry (car headings-left))
+                           (marker (car entry)))
+                      (cl-incf i)
+                      (message "org-gtasks: checking %d/%d..." i total)
+                      (pcase (aio-await (org-gtasks--push-at-marker marker))
+                        (`skipped (cl-incf skipped))
+                        (`t       (cl-incf success))
+                        (_        (cl-incf fail))))
+                    (setq headings-left (cdr headings-left))))
+                (let ((saved-files nil))
+                  (dolist (entry headings)
+                    (let ((buf (marker-buffer (car entry))))
+                      (when (and buf (buffer-modified-p buf)
+                                 (not (member (buffer-file-name buf) saved-files)))
+                        (with-current-buffer buf (save-buffer))
+                        (push (buffer-file-name buf) saved-files)))))
+                (message "org-gtasks: pushed %d, skipped %d unchanged, %d failed (of %d total)"
+                         success skipped fail total)))
+          (error (message "org-gtasks: push-all failed: %s" (error-message-string err))))
+      (setq org-gtasks--sync-in-progress nil))))
 
 ;;;###autoload
 (defun org-gtasks-sync (&optional list-id)
@@ -982,58 +1092,140 @@ heading that has both GTASK_ID and GTASK_LIST_ID properties."
 With LIST-ID, sync only that list.  Otherwise sync all configured lists.
 Pull runs first (Google → Org), then local changes are pushed."
   (interactive)
-  (let ((org-gtasks--syncing t))
-    (org-gtasks-pull list-id))
-  (org-gtasks-push-all)
-  (message "org-gtasks: sync complete"))
+  (when org-gtasks--sync-in-progress
+    (user-error "org-gtasks: sync already in progress"))
+  (setq org-gtasks--sync-in-progress t)
+  (message "org-gtasks: starting sync...")
+  (aio-with-async
+    (unwind-protect
+        (condition-case err
+            (progn
+              (let ((org-gtasks--syncing t))
+                (if list-id
+                    (let* ((lists (aio-await (org-gtasks--fetch-task-lists)))
+                           (lst (cl-find list-id lists
+                                         :key (lambda (l) (alist-get 'id l))
+                                         :test #'string=))
+                           (title (or (and lst (alist-get 'title lst)) "Unknown")))
+                      (aio-await (org-gtasks--pull-list list-id title)))
+                  (let ((lists (aio-await (org-gtasks--fetch-task-lists))))
+                    (dolist (lst lists)
+                      (let ((id (alist-get 'id lst))
+                            (title (alist-get 'title lst)))
+                        (when (or (null org-gtasks-list-file-alist)
+                                  (assoc id org-gtasks-list-file-alist))
+                          (aio-await (org-gtasks--pull-list id title))))))))
+              ;; push-all runs outside org-gtasks--syncing so it can push
+              (let* ((headings (org-gtasks--collect-all-task-headings))
+                     (total (length headings))
+                     (success 0) (skipped 0) (fail 0))
+                (unless (zerop total)
+                  (let ((headings-left headings)
+                        (i 0))
+                    (while headings-left
+                      (let* ((entry (car headings-left))
+                             (marker (car entry)))
+                        (cl-incf i)
+                        (message "org-gtasks: pushing %d/%d..." i total)
+                        (pcase (aio-await (org-gtasks--push-at-marker marker))
+                          (`skipped (cl-incf skipped))
+                          (`t       (cl-incf success))
+                          (_        (cl-incf fail))))
+                      (setq headings-left (cdr headings-left))))
+                  (let ((saved-files nil))
+                    (dolist (entry headings)
+                      (let ((buf (marker-buffer (car entry))))
+                        (when (and buf (buffer-modified-p buf)
+                                   (not (member (buffer-file-name buf) saved-files)))
+                          (with-current-buffer buf (save-buffer))
+                          (push (buffer-file-name buf) saved-files))))))
+                (message "org-gtasks: sync complete — pushed %d, skipped %d, %d failed"
+                         success skipped fail)))
+          (error (message "org-gtasks: sync failed: %s" (error-message-string err))))
+      (setq org-gtasks--sync-in-progress nil))))
+
+;;; Agenda support
+
+(aio-defun org-gtasks--agenda-do-at-point (fn)
+  "Execute FN at the org heading corresponding to the current agenda item.
+Switches to the source org buffer, runs FN at the heading, then
+returns to the agenda and refreshes it."
+  (let* ((agenda-buffer (current-buffer))
+         (marker (or (org-get-at-bol 'org-hd-marker)
+                     (org-get-at-bol 'org-marker)))
+         (buffer (and marker (marker-buffer marker)))
+         (pos (and marker (marker-position marker))))
+    (unless (and buffer pos)
+      (user-error "No Org heading at this agenda line"))
+    ;; Navigate without with-current-buffer/save-excursion wrappers —
+    ;; aio-await inside those is unsupported by generator.el's CPS transformer.
+    (set-buffer buffer)
+    (goto-char pos)
+    (org-back-to-heading t)
+    (aio-await (funcall fn))
+    ;; Return to agenda buffer and refresh
+    (set-buffer agenda-buffer)
+    (org-agenda-redo-all)))
 
 ;;;###autoload
 (defun org-gtasks-push-at-point ()
-  "Push the Org heading at point to Google Tasks."
+  "Push the Org heading at point to Google Tasks.
+Works from both org-mode buffers and org-agenda."
   (interactive)
-  (unless (org-at-heading-p)
-    (user-error "Not at an Org heading"))
-  (org-gtasks--push-task-at-point))
+  (aio-with-async
+    (condition-case err
+        (if (derived-mode-p 'org-agenda-mode)
+            (aio-await (org-gtasks--agenda-do-at-point #'org-gtasks--push-task-at-point))
+          (unless (org-at-heading-p)
+            (user-error "Not at an Org heading"))
+          (aio-await (org-gtasks--push-task-at-point)))
+      (error (message "org-gtasks: push failed: %s" (error-message-string err))))))
 
 ;;;###autoload
 (defun org-gtasks-create-task ()
   "Create a new Google Task interactively.
 Prompts for task list and title, creates both remotely and locally."
   (interactive)
-  (let* ((lists (org-gtasks--fetch-task-lists))
-         (list-names (mapcar (lambda (l)
-                               (cons (alist-get 'title l)
-                                     (alist-get 'id l)))
-                             lists))
-         (chosen-name (completing-read "Task list: " list-names nil t))
-         (list-id (cdr (assoc chosen-name list-names)))
-         (title (read-string "Task title: "))
-         (data `((title . ,title)
-                 (status . "needsAction")))
-         (result (org-gtasks--create-task list-id data)))
-    ;; Insert into Org
-    (org-gtasks--insert-task result list-id chosen-name)
-    (message "org-gtasks: created \"%s\" in \"%s\"" title chosen-name)))
+  (aio-with-async
+    (condition-case err
+        (let* ((lists (aio-await (org-gtasks--fetch-task-lists)))
+               (list-names (mapcar (lambda (l)
+                                     (cons (alist-get 'title l)
+                                           (alist-get 'id l)))
+                                   lists))
+               (chosen-name (completing-read "Task list: " list-names nil t))
+               (list-id (cdr (assoc chosen-name list-names)))
+               (title (read-string "Task title: "))
+               (data `((title . ,title) (status . "needsAction")))
+               (result (aio-await (org-gtasks--create-task list-id data))))
+          (org-gtasks--insert-task result list-id chosen-name)
+          (message "org-gtasks: created \"%s\" in \"%s\"" title chosen-name))
+      (error (message "org-gtasks: create failed: %s" (error-message-string err))))))
 
 ;;;###autoload
 (defun org-gtasks-browse-task ()
-  "Open the task at point in Google Tasks web UI."
+  "Open the task at point in Google Tasks web UI.
+Works from both org-mode buffers and org-agenda."
   (interactive)
-  (let ((url (org-entry-get nil "GTASK_URL")))
-    (if url
-        (browse-url url)
-      ;; Fallback: open generic Google Tasks page
-      (if (org-entry-get nil "GTASK_ID")
-          (browse-url "https://tasks.google.com/")
-        (user-error "No Google Task at point")))))
+  (if (derived-mode-p 'org-agenda-mode)
+      (org-gtasks--agenda-do-at-point
+       (lambda ()
+         (let ((url (org-entry-get nil "GTASK_URL")))
+           (if url
+               (browse-url url)
+             (if (org-entry-get nil "GTASK_ID")
+                 (browse-url "https://tasks.google.com/")
+               (user-error "No Google Task at point"))))))
+    (let ((url (org-entry-get nil "GTASK_URL")))
+      (if url
+          (browse-url url)
+        (if (org-entry-get nil "GTASK_ID")
+            (browse-url "https://tasks.google.com/")
+          (user-error "No Google Task at point"))))))
 
 
-;;;###autoload
-(defun org-gtasks-delete-at-point ()
-  "Delete the Google Task at point and handle the Org heading.
-Deletes the task from Google Tasks, then either archives or
-removes the Org heading based on user choice."
-  (interactive)
+(aio-defun org-gtasks--delete-at-point-impl ()
+  "Internal implementation of delete-at-point."
   (unless (org-at-heading-p)
     (user-error "Not at an Org heading"))
   (let ((task-id (org-entry-get nil "GTASK_ID"))
@@ -1042,9 +1234,9 @@ removes the Org heading based on user choice."
     (unless (and task-id list-id)
       (user-error "No Google Task at point"))
     (when (yes-or-no-p (format "Delete \"%s\" from Google Tasks? " title))
-      (org-gtasks--delete-task list-id task-id)
+      (aio-await (org-gtasks--delete-task list-id task-id))
       (let ((action (completing-read
-                     (format "Task deleted from Google. Org heading: "  title)
+                     (format "Task deleted from Google. Org heading: ")
                      '("archive" "delete" "mark cancelled" "keep as-is")
                      nil t nil nil "archive")))
         (pcase action
@@ -1064,6 +1256,20 @@ removes the Org heading based on user choice."
            (org-entry-delete nil "GTASK_ID")
            (org-entry-delete nil "GTASK_LIST_ID")
            (message "org-gtasks: deleted from Google, kept locally \"%s\"" title)))))))
+
+;;;###autoload
+(defun org-gtasks-delete-at-point ()
+  "Delete the Google Task at point and handle the Org heading.
+Deletes the task from Google Tasks, then either archives or
+removes the Org heading based on user choice.
+Works from both org-mode buffers and org-agenda."
+  (interactive)
+  (aio-with-async
+    (condition-case err
+        (if (derived-mode-p 'org-agenda-mode)
+            (aio-await (org-gtasks--agenda-do-at-point #'org-gtasks--delete-at-point-impl))
+          (aio-await (org-gtasks--delete-at-point-impl)))
+      (error (message "org-gtasks: delete failed: %s" (error-message-string err))))))
 
 
 ;;; Minor mode
